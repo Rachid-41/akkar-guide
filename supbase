@@ -1,6 +1,3 @@
-/* طبقة توافق: تستبدل window.claude بتطبيق مبني على Supabase.
-   الشاشات تستدعي: c.use("db") و c.use("user") و c.use("assets") بنفس الواجهة.
-   يجب تحميل مكتبة supabase-js قبل هذا الملف، وتعبئة المفتاح العام أدناه. */
 (function () {
   var SUPABASE_URL = "https://uyzpsgnooxsqdpwgczvo.supabase.co";
   var SUPABASE_KEY = "sb_publishable_mW3QtceDIIOxDlxwAOhbMQ_NJT6u4Za"; // المفتاح العام فقط، لا تضع المفتاح السري هنا
