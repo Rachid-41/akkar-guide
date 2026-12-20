@@ -1,0 +1,166 @@
+/* طبقة توافق: تستبدل window.claude بتطبيق مبني على Supabase.
+   الشاشات تستدعي: c.use("db") و c.use("user") و c.use("assets") بنفس الواجهة.
+   يجب تحميل مكتبة supabase-js قبل هذا الملف، وتعبئة المفتاح العام أدناه. */
+(function () {
+  var SUPABASE_URL = "https://uyzpsgnooxsqdpwgczvo.supabase.co";
+  var SUPABASE_KEY = "sb_publishable_mW3QtceDIIOxDlxwAOhbMQ_NJT6u4Za"; // المفتاح العام فقط، لا تضع المفتاح السري هنا
+  var BUCKET = "assets";
+
+  var sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+  // تحويل مسار المجموعة في الواجهة إلى جدول وفلتر
+  function resolve(path) {
+    var p = path.split("/");
+    if (p[0] === "chat" && p[1] === "rooms" && p[2]) {
+      return { table: "chat_messages", room: p[2] };
+    }
+    if (p[0] === "data" && p[1] === "users") {
+      return { table: "user_data", owner: p[2] || null };
+    }
+    return { table: path, room: null };
+  }
+
+  function rowToDoc(r) {
+    return Object.assign({}, r.data || {}, { id: r.id });
+  }
+
+  // اشتراك تحديث فوري: أي تغيير في الجدول يعيد الجلب
+  function watch(table, refetch) {
+    var ch = sb
+      .channel("w_" + table + "_" + Math.random().toString(36).slice(2))
+      .on("postgres_changes", { event: "*", schema: "public", table: table }, refetch)
+      .subscribe();
+    return function () { sb.removeChannel(ch); };
+  }
+
+  function collection(path) {
+    var target = resolve(path);
+
+    function query() {
+      var q = sb.from(target.table).select("id, data, created_at");
+      if (target.room) q = q.eq("data->>room", target.room);
+      if (target.owner) q = q.eq("data->>owner", target.owner);
+      return q;
+    }
+
+    return {
+      doc: function (id) {
+        return {
+          set: async function (obj) {
+            var data = Object.assign({}, obj);
+            delete data.id;
+            if (target.room) data.room = target.room;
+            if (target.owner) data.owner = target.owner;
+            var res = await sb.from(target.table).upsert({ id: String(id), data: data });
+            if (res.error) throw new Error(res.error.message);
+          },
+          delete: async function () {
+            var res = await sb.from(target.table).delete().eq("id", String(id));
+            if (res.error) throw new Error(res.error.message);
+          },
+          onSnapshot: function (ok, fail) {
+            var stop = false;
+            async function load() {
+              var res = await sb.from(target.table).select("id, data").eq("id", String(id)).maybeSingle();
+              if (stop) return;
+              if (res.error) return fail && fail(res.error);
+              var row = res.data;
+              ok({
+                exists: !!row,
+                data: function () { return row ? rowToDoc(row) : undefined; }
+              });
+            }
+            load();
+            var off = watch(target.table, load);
+            return function () { stop = true; off(); };
+          }
+        };
+      },
+      add: async function (obj) {
+        var data = Object.assign({}, obj);
+        delete data.id;
+        if (target.room) data.room = target.room;
+        if (target.owner) data.owner = target.owner;
+        var id = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2));
+        var res = await sb.from(target.table).insert({ id: id, data: data });
+        if (res.error) throw new Error(res.error.message);
+        return { id: id };
+      },
+      onSnapshot: function (ok, fail) {
+        var stop = false;
+        async function load() {
+          var res = await query().order("created_at", { ascending: true });
+          if (stop) return;
+          if (res.error) return fail && fail(res.error);
+          var docs = (res.data || []).map(function (r) {
+            return { id: r.id, data: function () { return rowToDoc(r); } };
+          });
+          ok({ docs: docs });
+        }
+        load();
+        var off = watch(target.table, load);
+        return function () { stop = true; off(); };
+      }
+    };
+  }
+
+  var db = { collection: collection };
+
+  function roleOf(session) {
+    var meta = (session && session.user && session.user.app_metadata) || {};
+    return meta.role === "admin" ? "admin" : "editor";
+  }
+
+  async function getSession() {
+    var s = await sb.auth.getSession();
+    return s.data.session;
+  }
+
+  var user = {
+    canEdit: async function () { return roleOf(await getSession()) === "admin"; },
+    can: async function () { return !!(await getSession()); },
+    me: async function () {
+      var s = await getSession();
+      if (!s) throw new Error("لم يتم تسجيل الدخول");
+      var u = s.user;
+      return { id: u.id, name: (u.user_metadata && u.user_metadata.name) || u.email || "" };
+    }
+  };
+
+  var assets = {
+    upload: async function (file, opts) {
+      var name = (crypto.randomUUID ? crypto.randomUUID() : Date.now() + Math.random().toString(36).slice(2));
+      var res = await sb.storage.from(BUCKET).upload(name, file, { contentType: (opts && opts.type) || file.type });
+      if (res.error) throw new Error(res.error.message);
+      return { id: res.data.path };
+    },
+    delete: async function (id) {
+      var res = await sb.storage.from(BUCKET).remove([id]);
+      if (res.error) throw new Error(res.error.message);
+    },
+    url: function (id) {
+      return sb.storage.from(BUCKET).getPublicUrl(id).data.publicUrl;
+    }
+  };
+
+  var services = { db: db, user: user, assets: assets };
+
+  window.claude = {
+    use: async function (name) { return services[name] || null; }
+  };
+
+  // تسجيل الدخول بالبريد وكلمة المرور
+  window.supaLogin = async function (email, password) {
+    var res = await sb.auth.signInWithPassword({ email: email, password: password });
+    if (res.error) throw new Error(res.error.message);
+    return res.data.session;
+  };
+  window.supaLogout = async function () { await sb.auth.signOut(); };
+  window.supaSession = getSession;
+})();
+
+// رابط عام للصور (الحاوية عامة، والأسماء عشوائية UUID)
+window.blobUrl = function (path) {
+  if (!path) return "";
+  return "https://uyzpsgnooxsqdpwgczvo.supabase.co" + "/storage/v1/object/public/assets/" + path;
+};
